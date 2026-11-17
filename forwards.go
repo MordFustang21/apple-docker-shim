@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,8 @@ import (
 )
 
 type runtimeAPI struct {
+	logDir      string
+	autoLogs    map[string]string
 	mu          sync.Mutex
 	forwards    map[string][]*portForward
 	execs       map[string]*execSession
@@ -216,7 +219,7 @@ func (api *runtimeAPI) restoreRunning(ctx context.Context) {
 }
 
 func (api *runtimeAPI) reapRemoved(ctx context.Context) {
-	if len(api.forwards) == 0 && len(api.autoVolumes) == 0 {
+	if len(api.forwards) == 0 && len(api.autoVolumes) == 0 && len(api.autoLogs) == 0 {
 		return
 	}
 	items, err := runtimeList[appleContainer](ctx, "list", "--all", "--format", "json")
@@ -233,6 +236,16 @@ func (api *runtimeAPI) reapRemoved(ctx context.Context) {
 			api.removeForwards(id)
 		}
 	}
+	for id, dir := range api.autoLogs {
+		if !existing[id] {
+			if err := os.RemoveAll(dir); err != nil {
+				slog.Warn("cannot remove captured logs", "container", id, "error", err)
+				continue
+			}
+			delete(api.autoLogs, id)
+		}
+	}
+
 	for id, volumes := range api.autoVolumes {
 		if !existing[id] {
 			deleteVolumes(volumes)

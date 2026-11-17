@@ -64,10 +64,14 @@ func streamCommand(w http.ResponseWriter, cmd *exec.Cmd, raw, stdout, stderr boo
 	return err
 }
 
-func containerLogs(w http.ResponseWriter, r *http.Request) {
+func (api *runtimeAPI) containerLogs(w http.ResponseWriter, r *http.Request) {
 	item, err := findContainer(r)
 	if err != nil {
 		runtimeError(w, err)
+		return
+	}
+
+	if api.capturedLogs(w, r, item) {
 		return
 	}
 
@@ -85,17 +89,14 @@ func containerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Apple reports combined container logs on stdout.
-	show := queryBool(r, "stdout") || queryBool(r, "stderr")
-	channel := byte(1)
-	if !queryBool(r, "stdout") {
-		channel = 2
+	show := queryBool(r, "stdout") || (item.Configuration.InitProcess.Terminal && queryBool(r, "stderr"))
+	if !show {
+		return
 	}
 	stream := &outputStream{response: w, raw: item.Configuration.InitProcess.Terminal}
 	w.Header().Set("Content-Type", "application/vnd.docker.raw-stream")
 	cmd := runtimeCommand(r.Context(), append(args, "--", item.ID)...)
-	if show {
-		cmd.Stdout = streamWriter{stream, channel}
-	}
+	cmd.Stdout = streamWriter{stream, 1}
 	var diagnostics strings.Builder
 	cmd.Stderr = &diagnostics
 	if err := cmd.Run(); err != nil && !stream.started {

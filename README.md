@@ -35,20 +35,36 @@ docker rm "$id"
 ```
 
 Use the binary name in scripts. A shell alias applies only in a shell that
-expands aliases.
+expands aliases. If a tool calls the `docker` executable directly, put a
+link to the shim named `docker` in a directory at the front of that tool's
+`PATH`. For example, after building the shim in the current directory:
+
+```sh
+shim_bin=$(mktemp -d)
+ln -s "$PWD/apple-docker-shim" "$shim_bin/docker"
+PATH="$shim_bin:$PATH" go test ./...
+```
 
 | Command | Options |
 | --- | --- |
-| `version`, `pull IMAGE`, `inspect CONTAINER` | No options |
-| `run -d IMAGE [COMMAND [ARG...]]` | `-d`, `--detach`, `--rm`, `--name`, `--entrypoint`, `--network`, `--user`, `--workdir`, `-e`/`--env`, `-v`/`--volume`, `-p`/`--publish` |
+| `version`, `pull IMAGE` | No options |
+| `run IMAGE [COMMAND [ARG...]]` | `-d`, `--detach`, `--rm`, `--name`, `--entrypoint`, `--network`, `--user`, `--workdir`, `-e`/`--env`, `-v`/`--volume`, `-p`/`--publish`, `-P`/`--publish-all`, `--tmpfs` |
+| `inspect CONTAINER` | `-f`/`--format` (Go template) |
+| `exec CONTAINER COMMAND [ARG...]` | `-e`/`--env`, `-u`/`--user`, `-w`/`--workdir` |
 | `ps` | `-a`/`--all` |
 | `logs CONTAINER` | `-f`/`--follow`, `--tail` |
 | `stop CONTAINER` | `-t`/`--time` in seconds |
 | `rm CONTAINER` | `-f`/`--force` |
 
-Put options before the image or container name. A publish value of
+Put options before the image or container name. Plain `run` shows live
+container output and returns the container exit code. Use `run -d` to start
+in the background and print the container ID. A publish value of
 `80`, `0:80`, or `127.0.0.1:0:80` requests a dynamic TCP host port.
-Use `inspect` to find that port.
+Use `inspect` to find that port. `-P` requests dynamic host ports for the
+image's exposed ports. Dynamic port publishing supports TCP. If Apple
+starts with a custom `--app-root`, set `APPLE_CONTAINER_APP_ROOT` to that
+path when you start the shim so it can read the image config.
+`--tmpfs /path` mounts a temporary filesystem inside the container.
 
 ## Connect Docker API clients
 
@@ -73,11 +89,15 @@ shim-owned anonymous volumes with missing containers at startup and shutdown.
 
 ## Runtime limits
 
-- Apple combines stdout and stderr in its container log output. The shim
-  sends the combined output in Docker log frames for containers without a TTY.
+- For containers the shim starts without a TTY, it saves stdout and stderr
+  separately in the `.logs` directory next to the socket. The logs API can
+  select either stream. When a client selects both streams, the shim does
+  not guarantee their relative order. The tail limit applies to each stream.
+- For containers without a shim capture, Apple supplies combined logs.
+  The shim uses stdout for that combined output. TTY output is a single stream.
 - Dynamic ports support TCP. They require the shim daemon to forward traffic
   while the container runs.
 - Use directory bind mounts. For file copy into a running container, use the
   archive API with an image that has `tar`.
-- Interactive run, CLI exec, image builds, and Compose are outside the
+- Interactive stdin and TTY, image builds, and Compose are outside the
   supported CLI commands.

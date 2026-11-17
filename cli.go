@@ -11,8 +11,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
+	"text/template"
 )
 
 type cliClient struct {
@@ -65,9 +68,25 @@ func (c cliClient) pull(image string) error {
 	}
 	defer body.Close()
 
+	info, err := os.Stderr.Stat()
+	terminal := err == nil && info.Mode()&os.ModeCharDevice != 0 && os.Getenv("TERM") != "dumb"
+	return displayPullProgress(body, os.Stderr, terminal)
+}
+
+func displayPullProgress(body io.Reader, output io.Writer, terminal bool) error {
+	active := false
+	defer func() {
+		if active {
+			fmt.Fprintln(output)
+		}
+	}()
+
 	decoder := json.NewDecoder(body)
 	for {
-		var progress struct{ Status, Error string }
+		var progress struct {
+			Status, Error string
+			Update        bool
+		}
 		err := decoder.Decode(&progress)
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -79,7 +98,16 @@ func (c cliClient) pull(image string) error {
 			return errors.New(progress.Error)
 		}
 		if progress.Status != "" {
-			fmt.Fprintln(os.Stderr, progress.Status)
+			if terminal && (progress.Update || active) {
+				fmt.Fprint(output, "\r\x1b[2K")
+			}
+			if terminal && progress.Update {
+				fmt.Fprint(output, progress.Status)
+				active = true
+			} else {
+				fmt.Fprintln(output, progress.Status)
+				active = false
+			}
 		}
 	}
 }
@@ -135,6 +163,17 @@ func (c cliClient) runContainer(args []string) error {
 		return nil
 	}
 
+	flags.BoolVar(&input.HostConfig.PublishAllPorts, "P", false, "Publish all exposed ports")
+	flags.BoolVar(&input.HostConfig.PublishAllPorts, "publish-all", false, "Publish all exposed ports")
+	flags.Func("tmpfs", "Mount a tmpfs at path[:options]", func(value string) error {
+		target, options, _ := strings.Cut(value, ":")
+		if input.HostConfig.Tmpfs == nil {
+			input.HostConfig.Tmpfs = map[string]string{}
+		}
+		input.HostConfig.Tmpfs[target] = options
+		return nil
+	})
+
 	flags.Func("e", "Environment variable", env)
 	flags.Func("env", "Environment variable", env)
 	flags.Func("v", "Volume or bind mount", bind)
@@ -144,8 +183,13 @@ func (c cliClient) runContainer(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if !detach || flags.NArg() == 0 {
-		return errors.New("usage: apple-docker-shim run -d [OPTIONS] IMAGE [COMMAND [ARG...]]")
+	if flags.NArg() == 0 {
+		return errors.New("usage: apple-docker-shim run [OPTIONS] IMAGE [COMMAND [ARG...]]")
+	}
+
+	removeAfterExit := !detach && input.HostConfig.AutoRemove
+	if removeAfterExit {
+		input.HostConfig.AutoRemove = false
 	}
 
 	input.Image, input.Cmd = flags.Arg(0), flags.Args()[1:]
@@ -181,7 +225,66 @@ func (c cliClient) runContainer(args []string) error {
 		return errors.Join(err, cleanupErr)
 	}
 	body.Close()
+	if !detach {
+		err := c.runForeground(route)
+		if removeAfterExit {
+			cleanup, cleanupErr := c.request("DELETE", route, nil)
+			if cleanupErr != nil {
+				return errors.Join(err, cleanupErr)
+			}
+			cleanup.Close()
+		}
+		return err
+	}
 	fmt.Println(created.Id)
+	return nil
+}
+
+type containerExit int
+
+func (code containerExit) Error() string {
+	return fmt.Sprintf("container exited with status %d", code)
+}
+
+func (c cliClient) runForeground(route string) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-signals:
+			body, err := c.request("POST", route+"/stop", nil)
+			if err == nil {
+				body.Close()
+			}
+		case <-done:
+		}
+	}()
+
+	body, err := c.request("GET", route+"/logs?stdout=true&stderr=true&follow=true&shim-wait=true", nil)
+	if err != nil {
+		return err
+	}
+	err = readFrames(body)
+	body.Close()
+	if err != nil {
+		return err
+	}
+
+	body, err = c.request("POST", route+"/wait", nil)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	var result struct{ StatusCode int }
+	if err := json.NewDecoder(body).Decode(&result); err != nil {
+		return err
+	}
+	if result.StatusCode != 0 {
+		return containerExit(result.StatusCode)
+	}
 	return nil
 }
 
@@ -205,7 +308,12 @@ func (c cliClient) run(command string, args []string) error {
 		return c.runContainer(args)
 	}
 
+	if command == "exec" {
+		return c.execContainer(args)
+	}
+
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	var format string
 	var all, follow, force bool
 	var tail string
 	var timeout int
@@ -223,7 +331,10 @@ func (c cliClient) run(command string, args []string) error {
 	case "stop":
 		flags.IntVar(&timeout, "t", 5, "Seconds to wait")
 		flags.IntVar(&timeout, "time", 5, "Seconds to wait")
-	case "inspect", "pull":
+	case "inspect":
+		flags.StringVar(&format, "f", "", "Format the output with a Go template")
+		flags.StringVar(&format, "format", "", "Format the output with a Go template")
+	case "pull":
 	default:
 		return fmt.Errorf("unknown command %q", command)
 	}
@@ -268,6 +379,22 @@ func (c cliClient) run(command string, args []string) error {
 	if command == "inspect" {
 		var item json.RawMessage
 		if err := json.NewDecoder(body).Decode(&item); err != nil {
+			return err
+		}
+		if format != "" {
+			tmpl, err := template.New("inspect").Parse(format)
+			if err != nil {
+				return err
+			}
+			var value any
+			if err := json.Unmarshal(item, &value); err != nil {
+				return err
+			}
+			var output bytes.Buffer
+			if err := tmpl.Execute(&output, value); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(os.Stdout, output.String())
 			return err
 		}
 		encoder := json.NewEncoder(os.Stdout)
@@ -329,4 +456,71 @@ func readFrames(body io.Reader) error {
 			return err
 		}
 	}
+}
+
+func (c cliClient) execContainer(args []string) error {
+	flags := flag.NewFlagSet("exec", flag.ContinueOnError)
+	input := struct {
+		Cmd, Env                   []string
+		User, WorkingDir           string
+		AttachStdout, AttachStderr bool
+	}{AttachStdout: true, AttachStderr: true}
+	flags.StringVar(&input.User, "u", "", "Container user")
+	flags.StringVar(&input.User, "user", "", "Container user")
+	flags.StringVar(&input.WorkingDir, "w", "", "Working directory")
+	flags.StringVar(&input.WorkingDir, "workdir", "", "Working directory")
+	addEnv := func(value string) error {
+		if key, _, assigned := strings.Cut(value, "="); !assigned {
+			if inherited, ok := os.LookupEnv(key); ok {
+				value = key + "=" + inherited
+			}
+		}
+		input.Env = append(input.Env, value)
+		return nil
+	}
+	flags.Func("e", "Environment variable", addEnv)
+	flags.Func("env", "Environment variable", addEnv)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() < 2 {
+		return errors.New("usage: apple-docker-shim exec [OPTIONS] CONTAINER COMMAND [ARG...]")
+	}
+
+	input.Cmd = flags.Args()[1:]
+	body, err := c.request("POST", "/containers/"+url.PathEscape(flags.Arg(0))+"/exec", input)
+	if err != nil {
+		return err
+	}
+	var session struct{ ID string }
+	err = json.NewDecoder(body).Decode(&session)
+	body.Close()
+	if err != nil {
+		return err
+	}
+
+	route := "/exec/" + url.PathEscape(session.ID)
+	body, err = c.request("POST", route+"/start", struct{}{})
+	if err != nil {
+		return err
+	}
+	err = readFrames(body)
+	body.Close()
+	if err != nil {
+		return err
+	}
+
+	body, err = c.request("GET", route+"/json", nil)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	var status struct{ ExitCode int }
+	if err := json.NewDecoder(body).Decode(&status); err != nil {
+		return err
+	}
+	if status.ExitCode != 0 {
+		return containerExit(status.ExitCode)
+	}
+	return nil
 }

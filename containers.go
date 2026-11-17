@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -30,6 +31,7 @@ type createRequest struct {
 	ExposedPorts            map[string]json.RawMessage
 	HostConfig              struct {
 		Binds                                   []string
+		Tmpfs                                   map[string]string
 		AutoRemove, PublishAllPorts, Privileged bool
 		NetworkMode                             string
 		PortBindings                            map[string][]portBinding
@@ -108,6 +110,17 @@ func containerArgs(input createRequest, name, platform string) ([]string, error)
 		args = append(args, "--label="+key+"="+value)
 	}
 
+	for target, options := range input.HostConfig.Tmpfs {
+		if !path.IsAbs(target) || strings.Contains(target, ":") {
+			return nil, fmt.Errorf("tmpfs target must be an absolute path: %q", target)
+		}
+		spec := target
+		if options != "" {
+			spec += ":" + options
+		}
+		args = append(args, "--tmpfs="+spec)
+	}
+
 	for _, bind := range input.HostConfig.Binds {
 		args = append(args, "--volume="+bind)
 	}
@@ -177,6 +190,20 @@ func containerArgs(input createRequest, name, platform string) ([]string, error)
 	return append(append(args, "--", input.Image), cmd...), nil
 }
 
+func (input *createRequest) publishExposedPorts(imagePorts map[string]json.RawMessage) {
+	if input.HostConfig.PortBindings == nil {
+		input.HostConfig.PortBindings = map[string][]portBinding{}
+	}
+
+	for _, ports := range []map[string]json.RawMessage{imagePorts, input.ExposedPorts} {
+		for port := range ports {
+			if len(input.HostConfig.PortBindings[port]) == 0 {
+				input.HostConfig.PortBindings[port] = []portBinding{{}}
+			}
+		}
+	}
+}
+
 func parsePort(port string) (int, string, error) {
 	number, proto, _ := strings.Cut(port, "/")
 	if proto == "" {
@@ -209,15 +236,23 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	images, err := runtimeList[appleImage](r.Context(), "image", "inspect", "--", input.Image)
+	if err != nil {
+		runtimeError(w, err)
+		return
+	}
+	if len(images) == 0 {
+		apiError(w, http.StatusNotFound, fmt.Errorf("image %q not found", input.Image))
+		return
+	}
+
 	if input.HostConfig.PublishAllPorts {
-		if input.HostConfig.PortBindings == nil {
-			input.HostConfig.PortBindings = map[string][]portBinding{}
+		ports, err := images[0].exposedPorts(r.URL.Query().Get("platform"))
+		if err != nil {
+			runtimeError(w, err)
+			return
 		}
-		for port := range input.ExposedPorts {
-			if len(input.HostConfig.PortBindings[port]) == 0 {
-				input.HostConfig.PortBindings[port] = []portBinding{{}}
-			}
-		}
+		input.publishExposedPorts(ports)
 	}
 
 	api.mu.Lock()
@@ -242,16 +277,6 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 		}
 		data, _ := json.Marshal(specs)
 		input.Labels[shimLabel+"ports"] = string(data)
-	}
-
-	images, err := runtimeList[appleImage](r.Context(), "image", "inspect", "--", input.Image)
-	if err != nil {
-		runtimeError(w, err)
-		return
-	}
-	if len(images) == 0 {
-		apiError(w, http.StatusNotFound, fmt.Errorf("image %q not found", input.Image))
-		return
 	}
 
 	owned, err := prepareMounts(r.Context(), &input, name)
@@ -489,7 +514,16 @@ func (api *runtimeAPI) containerAction(action string) http.HandlerFunc {
 				forward.releaseBackend()
 			}
 		}
-		if _, err := runtimeOutput(r.Context(), append(args, "--", item.ID)...); err != nil {
+		current := item
+		if action == "start" && !item.Configuration.InitProcess.Terminal && api.logDir != "" {
+			current, err = api.startCaptured(r, item)
+		} else {
+			_, err = runtimeOutput(r.Context(), append(args, "--", item.ID)...)
+			if err == nil && action == "start" && len(api.forwards[item.ID]) != 0 {
+				current, err = findContainer(r)
+			}
+		}
+		if err != nil {
 			runtimeError(w, err)
 			return
 		}
@@ -497,17 +531,19 @@ func (api *runtimeAPI) containerAction(action string) http.HandlerFunc {
 		autoRemove := item.Configuration.Labels[shimLabel+"auto-remove"] == "true"
 		switch {
 		case action == "start":
-			if forwards := api.forwards[item.ID]; len(forwards) != 0 {
-				current, err := findContainer(r)
-				if err != nil {
-					runtimeError(w, err)
-					return
-				}
-				setForwardTargets(forwards, current)
+			setForwardTargets(api.forwards[item.ID], current)
+			if autoRemove && api.logDir != "" && !item.Configuration.InitProcess.Terminal {
+				api.autoLogs[item.ID] = api.capturePath(item)
 			}
 		case action == "rm" || (action == "stop" && autoRemove):
 			api.removeForwards(item.ID)
+			if api.logDir != "" {
+				if err := os.RemoveAll(api.capturePath(item)); err != nil {
+					slog.Warn("cannot remove captured logs", "container", item.ID, "error", err)
+				}
+			}
 			delete(api.autoVolumes, item.ID)
+			delete(api.autoLogs, item.ID)
 			if volumes := item.Configuration.Labels[shimLabel+"volumes"]; volumes != "" {
 				deleteVolumes(strings.Split(volumes, ","))
 			}

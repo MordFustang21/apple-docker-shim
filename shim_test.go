@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -63,5 +67,101 @@ func TestStreamFrame(t *testing.T) {
 	want := append(header[:], "test"...)
 	if !bytes.Equal(res.Body.Bytes(), want) {
 		t.Fatalf("frame = %v, want %v", res.Body.Bytes(), want)
+	}
+}
+
+func TestSeekLogTail(t *testing.T) {
+	for _, test := range []struct {
+		input, want string
+		lines       int64
+	}{
+		{"a\nb\n", "b\n", 1},
+		{"a\nb", "b", 1},
+		{"a\nb", "", 0},
+		{"a\nb", "a\nb", 3},
+	} {
+		file, err := os.CreateTemp(t.TempDir(), "log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString(test.input); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		if err := seekLogTail(file, test.lines); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+
+		got, err := io.ReadAll(file)
+		file.Close()
+		if err != nil || string(got) != test.want {
+			t.Fatalf("tail %d of %q = %q, %v; want %q", test.lines, test.input, got, err, test.want)
+		}
+	}
+}
+
+func TestPullProgress(t *testing.T) {
+	res := httptest.NewRecorder()
+	progress := pullProgress{
+		stream:   json.NewEncoder(res),
+		response: http.NewResponseController(res),
+	}
+	for _, chunk := range []string{"Fetching ", "10%\rFetching 20%\r\n", "Unpacking\n"} {
+		if _, err := progress.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := "{\"status\":\"Fetching 10%\",\"update\":true}\n{\"status\":\"Fetching 20%\",\"update\":true}\n{\"status\":\"Unpacking\",\"update\":true}\n"
+	if res.Body.String() != want || !res.Flushed {
+		t.Fatalf("progress = %q, flushed = %v", res.Body.String(), res.Flushed)
+	}
+}
+
+func TestDisplayPullProgress(t *testing.T) {
+	input := "{\"status\":\"Pulling\",\"update\":true}\n{\"status\":\"Pulled\"}\n"
+	for _, test := range []struct {
+		terminal bool
+		want     string
+	}{
+		{true, "\r\x1b[2KPulling\r\x1b[2KPulled\n"},
+		{false, "Pulling\nPulled\n"},
+	} {
+		var output bytes.Buffer
+		if err := displayPullProgress(strings.NewReader(input), &output, test.terminal); err != nil {
+			t.Fatal(err)
+		}
+		if output.String() != test.want {
+			t.Fatalf("terminal %t: got %q, want %q", test.terminal, output.String(), test.want)
+		}
+	}
+}
+
+func TestPublishExposedPorts(t *testing.T) {
+	var image appleImage
+	data := []byte(`{"variants":[{"config":{"architecture":"arm64","os":"linux","config":{"ExposedPorts":{"5432/tcp":{},"8080/tcp":{}}}}}]}`)
+	if err := json.Unmarshal(data, &image); err != nil {
+		t.Fatal(err)
+	}
+	ports, err := image.exposedPorts("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var input createRequest
+	input.Image = "postgres"
+	input.HostConfig.PortBindings = map[string][]portBinding{"8080/tcp": {{HostPort: "18080"}}}
+	input.HostConfig.Tmpfs = map[string]string{"/var/lib/postgresql/data": ""}
+	input.publishExposedPorts(ports)
+	if bindings := input.HostConfig.PortBindings["5432/tcp"]; len(bindings) != 1 || bindings[0].HostPort != "" {
+		t.Fatalf("dynamic binding = %+v", bindings)
+	}
+	args, err := containerArgs(input, "db", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(args, "--tmpfs=/var/lib/postgresql/data") || !slices.Contains(args, "--publish=18080:8080/tcp") {
+		t.Fatalf("args = %q", args)
 	}
 }

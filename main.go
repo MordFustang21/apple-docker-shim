@@ -128,7 +128,12 @@ func serve(ctx context.Context, socket string, cleanup bool) error {
 	}
 	defer listener.Close()
 
-	api := &runtimeAPI{forwards: map[string][]*portForward{}, execs: map[string]*execSession{}, autoVolumes: map[string][]string{}}
+	logDir := socket + ".logs"
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		return fmt.Errorf("create log directory: %w", err)
+	}
+
+	api := &runtimeAPI{logDir: logDir, forwards: map[string][]*portForward{}, execs: map[string]*execSession{}, autoVolumes: map[string][]string{}, autoLogs: map[string]string{}}
 	restore, cancel := context.WithTimeout(ctx, 5*time.Second)
 	api.restoreRunning(restore)
 	if cleanup {
@@ -220,7 +225,7 @@ func printVersion(socket string) error {
 }
 
 func run(args []string) error {
-	usage := "Usage: apple-docker-shim serve [--socket PATH] | version | pull | run | ps | inspect | logs | stop | rm"
+	usage := "Usage: apple-docker-shim serve [--socket PATH] | version | pull | run | ps | inspect | exec | logs | stop | rm"
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println(usage)
 		return nil
@@ -263,6 +268,13 @@ func run(args []string) error {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var code containerExit
+		if errors.As(err, &code) {
+			if err != code {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

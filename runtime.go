@@ -76,7 +76,8 @@ func (api *runtimeAPI) registerRuntimeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /containers/{id}/start", api.containerAction("start"))
 	mux.HandleFunc("POST /containers/{id}/stop", api.containerAction("stop"))
 	mux.HandleFunc("DELETE /containers/{id}", api.containerAction("rm"))
-	mux.HandleFunc("GET /containers/{id}/logs", containerLogs)
+	mux.HandleFunc("GET /containers/{id}/logs", api.containerLogs)
+	mux.HandleFunc("POST /containers/{id}/wait", api.waitContainer)
 	registerResourceRoutes(mux)
 	api.registerExecRoutes(mux)
 }
