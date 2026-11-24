@@ -30,6 +30,14 @@ type daemonError struct {
 func (err daemonError) Error() string { return err.message }
 
 func (c cliClient) request(method, path string, input any) (io.ReadCloser, error) {
+	response, err := c.requestResponse(method, path, input)
+	if err != nil {
+		return nil, err
+	}
+	return response.Body, nil
+}
+
+func (c cliClient) requestResponse(method, path string, input any) (*http.Response, error) {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -58,7 +66,7 @@ func (c cliClient) request(method, path string, input any) (io.ReadCloser, error
 		_ = json.NewDecoder(response.Body).Decode(&failure)
 		return nil, daemonError{response.StatusCode, failure.Message}
 	}
-	return response.Body, nil
+	return response, nil
 }
 
 func (c cliClient) pull(image string) error {
@@ -371,10 +379,11 @@ func (c cliClient) run(command string, args []string) error {
 			"stdout": {"true"}, "stderr": {"true"}, "follow": {strconv.FormatBool(follow)}, "tail": {tail},
 		}.Encode()
 	}
-	body, err := c.request(method, route, nil)
+	response, err := c.requestResponse(method, route, nil)
 	if err != nil {
 		return err
 	}
+	body := response.Body
 	defer body.Close()
 	if command == "inspect" {
 		var item json.RawMessage
@@ -402,17 +411,22 @@ func (c cliClient) run(command string, args []string) error {
 		return encoder.Encode([]json.RawMessage{item})
 	}
 	if command == "logs" {
-		info, err := c.request("GET", "/containers/"+url.PathEscape(id)+"/json", nil)
-		if err != nil {
-			return err
+		tty := response.Header.Get(logTTYHeader)
+		if tty == "" {
+			// Older daemons do not report the stream format with the logs.
+			info, err := c.request("GET", "/containers/"+url.PathEscape(id)+"/json", nil)
+			if err != nil {
+				return err
+			}
+			var item struct{ Config struct{ Tty bool } }
+			err = json.NewDecoder(info).Decode(&item)
+			info.Close()
+			if err != nil {
+				return err
+			}
+			tty = strconv.FormatBool(item.Config.Tty)
 		}
-		var item struct{ Config struct{ Tty bool } }
-		err = json.NewDecoder(info).Decode(&item)
-		info.Close()
-		if err != nil {
-			return err
-		}
-		if item.Config.Tty {
+		if tty == "true" {
 			_, err := io.Copy(os.Stdout, body)
 			return err
 		}

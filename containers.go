@@ -257,7 +257,11 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	api.reapRemoved(r.Context())
+	// The periodic reaper handles other IDs. Check now only when this
+	// request could reuse a name with resources still tracked by the shim.
+	if len(api.forwards[name]) != 0 || api.autoLogs[name] != "" || len(api.autoVolumes[name]) != 0 {
+		api.reapRemoved(r.Context())
+	}
 
 	forwards, err := reservePorts(input.HostConfig.PortBindings)
 	if err != nil {

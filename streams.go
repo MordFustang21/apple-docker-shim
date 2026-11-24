@@ -64,12 +64,16 @@ func streamCommand(w http.ResponseWriter, cmd *exec.Cmd, raw, stdout, stderr boo
 	return err
 }
 
+const logTTYHeader = "X-Apple-Docker-Shim-Tty"
+
 func (api *runtimeAPI) containerLogs(w http.ResponseWriter, r *http.Request) {
 	item, err := findContainer(r)
 	if err != nil {
 		runtimeError(w, err)
 		return
 	}
+
+	w.Header().Set(logTTYHeader, strconv.FormatBool(item.Configuration.InitProcess.Terminal))
 
 	if api.capturedLogs(w, r, item) {
 		return

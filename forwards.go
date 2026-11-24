@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -222,14 +223,15 @@ func (api *runtimeAPI) reapRemoved(ctx context.Context) {
 	if len(api.forwards) == 0 && len(api.autoVolumes) == 0 && len(api.autoLogs) == 0 {
 		return
 	}
-	items, err := runtimeList[appleContainer](ctx, "list", "--all", "--format", "json")
+	output, err := runtimeOutput(ctx, "list", "--all", "--quiet")
 	if err != nil {
 		return
 	}
 
-	existing := make(map[string]bool, len(items))
-	for _, item := range items {
-		existing[item.ID] = true
+	ids := bytes.Fields(output)
+	existing := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		existing[string(id)] = true
 	}
 	for id := range api.forwards {
 		if !existing[id] {

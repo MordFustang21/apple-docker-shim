@@ -224,10 +224,40 @@ func printVersion(socket string) error {
 	return nil
 }
 
+const commandHelp = `Apple Docker Shim
+Run Docker tools with Apple's container runtime.
+
+Usage:
+  apple-docker-shim COMMAND [OPTIONS] [ARGUMENTS]
+
+Commands:
+  serve     Start the Docker API server
+  version   Show the client and server versions
+  pull      Download a container image
+  run       Create and start a container
+  ps        List containers
+  inspect   Show container details
+  exec      Run a command in a container
+  logs      Show container output
+  stop      Stop a container
+  rm        Remove a container
+
+Examples:
+  apple-docker-shim serve
+  apple-docker-shim run -d -p 8080:80 nginx:alpine
+  apple-docker-shim logs --follow CONTAINER
+
+Connection:
+  The server socket defaults to ~/.apple-docker.sock.
+  Set DOCKER_HOST=unix:///path/to/socket for client commands.
+
+Use "apple-docker-shim COMMAND --help" for command options.
+`
+
 func run(args []string) error {
-	usage := "Usage: apple-docker-shim serve [--socket PATH] | version | pull | run | ps | inspect | exec | logs | stop | rm"
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println(usage)
+	usage := "Usage: apple-docker-shim serve [--socket PATH] [--debug] [--cleanup]"
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Print(commandHelp)
 		return nil
 	}
 	home, err := os.UserHomeDir()
@@ -257,8 +287,12 @@ func run(args []string) error {
 		defer cancel()
 		return serve(ctx, socket, *cleanup)
 	case "version":
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			fmt.Println("Usage: apple-docker-shim version\n\nShow the client and server versions.")
+			return nil
+		}
 		if len(args) != 1 {
-			return errors.New(usage)
+			return errors.New("Usage: apple-docker-shim version")
 		}
 		return printVersion(socket)
 	default:
