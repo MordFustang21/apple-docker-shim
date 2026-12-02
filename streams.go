@@ -31,19 +31,32 @@ func (w streamWriter) Write(data []byte) (int, error) {
 	defer s.mu.Unlock()
 
 	s.started = true
+	write := s.response.Write
 	if !s.raw {
-		var header [8]byte
-		header[0] = w.channel
-		binary.BigEndian.PutUint32(header[4:], uint32(len(data)))
-		if _, err := s.response.Write(header[:]); err != nil {
-			return 0, err
-		}
+		write = multiplexedWriter{s.response, w.channel}.Write
 	}
-	n, err := s.response.Write(data)
+
+	n, err := write(data)
 	if err == nil {
 		err = http.NewResponseController(s.response).Flush()
 	}
 	return n, err
+}
+
+type multiplexedWriter struct {
+	output  io.Writer
+	channel byte
+}
+
+func (w multiplexedWriter) Write(data []byte) (int, error) {
+	var header [8]byte
+	header[0] = w.channel
+	binary.BigEndian.PutUint32(header[4:], uint32(len(data)))
+
+	if _, err := w.output.Write(header[:]); err != nil {
+		return 0, err
+	}
+	return w.output.Write(data)
 }
 
 func streamCommand(w http.ResponseWriter, cmd *exec.Cmd, raw, stdout, stderr bool) error {
@@ -80,7 +93,7 @@ func (api *runtimeAPI) containerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	args := []string{"logs"}
-	if queryBool(r, "follow") && item.Status.State == "running" {
+	if queryParamAsBool(r, "follow") && item.Status.State == "running" {
 		args = append(args, "--follow")
 	}
 	if tail := r.URL.Query().Get("tail"); tail != "" && tail != "all" {
@@ -93,16 +106,18 @@ func (api *runtimeAPI) containerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Apple reports combined container logs on stdout.
-	show := queryBool(r, "stdout") || (item.Configuration.InitProcess.Terminal && queryBool(r, "stderr"))
+	show := queryParamAsBool(r, "stdout") || (item.Configuration.InitProcess.Terminal && queryParamAsBool(r, "stderr"))
 	if !show {
 		return
 	}
+
 	stream := &outputStream{response: w, raw: item.Configuration.InitProcess.Terminal}
 	w.Header().Set("Content-Type", "application/vnd.docker.raw-stream")
 	cmd := runtimeCommand(r.Context(), append(args, "--", item.ID)...)
 	cmd.Stdout = streamWriter{stream, 1}
 	var diagnostics strings.Builder
 	cmd.Stderr = &diagnostics
+
 	if err := cmd.Run(); err != nil && !stream.started {
 		if diagnostics.Len() > 0 {
 			err = errors.New(strings.TrimSpace(diagnostics.String()))
@@ -138,6 +153,7 @@ func (api *runtimeAPI) createExec(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &input) {
 		return
 	}
+
 	if len(input.Cmd) == 0 || input.Privileged || input.AttachStdin {
 		apiError(w, http.StatusBadRequest, errors.New("exec requires a command and does not support stdin or privileged mode"))
 		return
@@ -169,6 +185,7 @@ func (api *runtimeAPI) startExec(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &input) {
 		return
 	}
+
 	if input.Detach {
 		apiError(w, http.StatusBadRequest, errors.New("detached exec is unsupported"))
 		return

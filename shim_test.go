@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandshake(t *testing.T) {
@@ -70,6 +73,99 @@ func TestStreamFrame(t *testing.T) {
 	}
 }
 
+func TestAttachAndWaitBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SHIM_TEST_STARTED", filepath.Join(dir, "started"))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	runtime := `#!/bin/sh
+case "$1" in
+inspect)
+    if [ -f "$SHIM_TEST_STARTED" ]; then
+        printf '%s\n' '[{"id":"example","status":{"state":"stopped","startedDate":"2026-01-01T00:00:00Z"}}]'
+    else
+        printf '%s\n' '[{"id":"example","status":{"state":"stopped"}}]'
+    fi
+    ;;
+start)
+    printf 'out\n'
+    printf 'err\n' >&2
+    : > "$SHIM_TEST_STARTED"
+    exit 17
+    ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "container"), []byte(runtime), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &runtimeAPI{logDir: dir}
+	server := httptest.NewServer(api.handler())
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const route = "/v1.44/containers/example"
+	post := func(suffix string, status int) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+route+suffix, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status == http.StatusSwitchingProtocols {
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "tcp")
+		}
+		response, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = response.Body.Close() })
+		if response.StatusCode != status {
+			t.Fatalf("%s: got %s, want %d", suffix, response.Status, status)
+		}
+		return response
+	}
+
+	attach := post("/attach?stream=1&stdout=1&stderr=1", http.StatusSwitchingProtocols)
+	if attach.Header.Get("Upgrade") != "tcp" {
+		t.Fatalf("attach headers = %v", attach.Header)
+	}
+
+	wait := post("/wait?condition=next-exit", http.StatusOK)
+	post("/start", http.StatusNoContent)
+
+	var outputs [3]bytes.Buffer
+	for {
+		var header [8]byte
+		if _, err := io.ReadFull(attach.Body, header[:]); err != nil {
+			if err != io.EOF {
+				t.Fatal(err)
+			}
+			break
+		}
+		if header[0] != 1 && header[0] != 2 {
+			t.Fatalf("invalid stream channel %d", header[0])
+		}
+		size := binary.BigEndian.Uint32(header[4:])
+		if _, err := io.CopyN(&outputs[header[0]], attach.Body, int64(size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if outputs[1].String() != "out\n" || outputs[2].String() != "err\n" {
+		t.Fatalf("stdout = %q, stderr = %q", &outputs[1], &outputs[2])
+	}
+
+	var result struct{ StatusCode int }
+	if err := json.NewDecoder(wait.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result.StatusCode != 17 {
+		t.Fatalf("exit status = %d, want 17", result.StatusCode)
+	}
+}
+
 func TestSeekLogTail(t *testing.T) {
 	for _, test := range []struct {
 		input, want string
@@ -98,24 +194,6 @@ func TestSeekLogTail(t *testing.T) {
 		if err != nil || string(got) != test.want {
 			t.Fatalf("tail %d of %q = %q, %v; want %q", test.lines, test.input, got, err, test.want)
 		}
-	}
-}
-
-func TestPullProgress(t *testing.T) {
-	res := httptest.NewRecorder()
-	progress := pullProgress{
-		stream:   json.NewEncoder(res),
-		response: http.NewResponseController(res),
-	}
-	for _, chunk := range []string{"Fetching ", "10%\rFetching 20%\r\n", "Unpacking\n"} {
-		if _, err := progress.Write([]byte(chunk)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	want := "{\"status\":\"Fetching 10%\",\"update\":true}\n{\"status\":\"Fetching 20%\",\"update\":true}\n{\"status\":\"Unpacking\",\"update\":true}\n"
-	if res.Body.String() != want || !res.Flushed {
-		t.Fatalf("progress = %q, flushed = %v", res.Body.String(), res.Flushed)
 	}
 }
 

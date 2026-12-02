@@ -19,12 +19,13 @@ import (
 )
 
 type runtimeAPI struct {
-	logDir      string
-	autoLogs    map[string]string
-	mu          sync.Mutex
-	forwards    map[string][]*portForward
-	execs       map[string]*execSession
-	autoVolumes map[string][]string
+	logDir       string
+	autoLogs     map[string]string
+	captureUsers map[string]int
+	mu           sync.Mutex
+	forwards     map[string][]*portForward
+	execs        map[string]*execSession
+	autoVolumes  map[string][]string
 }
 
 func randomID() string {
@@ -223,6 +224,7 @@ func (api *runtimeAPI) reapRemoved(ctx context.Context) {
 	if len(api.forwards) == 0 && len(api.autoVolumes) == 0 && len(api.autoLogs) == 0 {
 		return
 	}
+
 	output, err := runtimeOutput(ctx, "list", "--all", "--quiet")
 	if err != nil {
 		return
@@ -233,13 +235,15 @@ func (api *runtimeAPI) reapRemoved(ctx context.Context) {
 	for _, id := range ids {
 		existing[string(id)] = true
 	}
+
 	for id := range api.forwards {
 		if !existing[id] {
 			api.removeForwards(id)
 		}
 	}
+
 	for id, dir := range api.autoLogs {
-		if !existing[id] {
+		if !existing[id] && api.captureUsers[dir] == 0 {
 			if err := os.RemoveAll(dir); err != nil {
 				slog.Warn("cannot remove captured logs", "container", id, "error", err)
 				continue

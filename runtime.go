@@ -10,6 +10,25 @@ import (
 	"strings"
 )
 
+func (api *runtimeAPI) registerRuntimeRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /images/json", listImages)
+	mux.HandleFunc("GET /images/{name...}", inspectImageRoute)
+	mux.HandleFunc("POST /images/create", pullImage)
+
+	mux.HandleFunc("POST /containers/create", api.createContainer)
+	mux.HandleFunc("GET /containers/json", listContainers)
+	mux.HandleFunc("GET /containers/{id}/json", inspectContainer)
+	mux.HandleFunc("POST /containers/{id}/start", api.containerAction("start"))
+	mux.HandleFunc("POST /containers/{id}/stop", api.containerAction("stop"))
+	mux.HandleFunc("DELETE /containers/{id}", api.containerAction("rm"))
+	mux.HandleFunc("GET /containers/{id}/logs", api.containerLogs)
+	mux.HandleFunc("POST /containers/{id}/attach", api.attachContainer)
+	mux.HandleFunc("POST /containers/{id}/wait", api.waitContainer)
+
+	registerResourceRoutes(mux)
+	api.registerExecRoutes(mux)
+}
+
 func runtimeCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "container", args...)
 }
@@ -45,17 +64,20 @@ func apiError(w http.ResponseWriter, status int, err error) {
 }
 
 func runtimeError(w http.ResponseWriter, err error) {
-	status := http.StatusInternalServerError
+	apiError(w, runtimeStatus(err), err)
+}
+
+func runtimeStatus(err error) int {
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "notfound"), strings.Contains(message, "not found"), strings.Contains(message, "does not exist"):
-		status = http.StatusNotFound
+		return http.StatusNotFound
 	case strings.Contains(message, "alreadyexists"), strings.Contains(message, "already exists"), strings.Contains(message, "in use"):
-		status = http.StatusConflict
+		return http.StatusConflict
 	case strings.Contains(message, "invalidargument"), strings.Contains(message, "invalid argument"):
-		status = http.StatusBadRequest
+		return http.StatusBadRequest
 	}
-	apiError(w, status, err)
+	return http.StatusInternalServerError
 }
 
 func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
@@ -64,20 +86,4 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
 		return false
 	}
 	return true
-}
-
-func (api *runtimeAPI) registerRuntimeRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /images/json", listImages)
-	mux.HandleFunc("GET /images/{name...}", inspectImageRoute)
-	mux.HandleFunc("POST /images/create", pullImage)
-	mux.HandleFunc("POST /containers/create", api.createContainer)
-	mux.HandleFunc("GET /containers/json", listContainers)
-	mux.HandleFunc("GET /containers/{id}/json", inspectContainer)
-	mux.HandleFunc("POST /containers/{id}/start", api.containerAction("start"))
-	mux.HandleFunc("POST /containers/{id}/stop", api.containerAction("stop"))
-	mux.HandleFunc("DELETE /containers/{id}", api.containerAction("rm"))
-	mux.HandleFunc("GET /containers/{id}/logs", api.containerLogs)
-	mux.HandleFunc("POST /containers/{id}/wait", api.waitContainer)
-	registerResourceRoutes(mux)
-	api.registerExecRoutes(mux)
 }

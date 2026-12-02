@@ -103,6 +103,7 @@ func containerArgs(input createRequest, name, platform string) ([]string, error)
 			args = append(args, "--env="+env)
 		}
 	}
+
 	for key, value := range input.Labels {
 		if strings.Contains(key, "=") {
 			return nil, fmt.Errorf("invalid label key %q", key)
@@ -124,6 +125,7 @@ func containerArgs(input createRequest, name, platform string) ([]string, error)
 	for _, bind := range input.HostConfig.Binds {
 		args = append(args, "--volume="+bind)
 	}
+
 	for _, mount := range input.HostConfig.Mounts {
 		if mount.Type != "bind" && mount.Type != "volume" {
 			return nil, fmt.Errorf("unsupported mount type %q", mount.Type)
@@ -147,6 +149,7 @@ func containerArgs(input createRequest, name, platform string) ([]string, error)
 	if network == "none" {
 		args = append(args, "--network=none")
 	}
+
 	for name, endpoint := range input.NetworkingConfig.EndpointsConfig {
 		spec := name
 		for _, alias := range endpoint.Aliases {
@@ -226,9 +229,11 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "shim-" + randomID()
 	}
+
 	if input.Labels == nil {
 		input.Labels = map[string]string{}
 	}
+
 	for key := range input.Labels {
 		if strings.HasPrefix(key, shimLabel) {
 			apiError(w, http.StatusBadRequest, fmt.Errorf("reserved label %q", key))
@@ -257,6 +262,7 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 
 	api.mu.Lock()
 	defer api.mu.Unlock()
+
 	// The periodic reaper handles other IDs. Check now only when this
 	// request could reuse a name with resources still tracked by the shim.
 	if len(api.forwards[name]) != 0 || api.autoLogs[name] != "" || len(api.autoVolumes[name]) != 0 {
@@ -268,12 +274,14 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
+
 	keep := false
 	defer func() {
 		if !keep {
 			closeForwards(forwards)
 		}
 	}()
+
 	if len(forwards) > 0 {
 		specs := make([]forwardSpec, 0, len(forwards))
 		for _, forward := range forwards {
@@ -293,12 +301,14 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 			deleteVolumes(owned)
 		}
 	}()
+
 	if len(owned) != 0 {
 		input.Labels[shimLabel+"volumes"] = strings.Join(owned, ",")
 	}
 	if input.HostConfig.AutoRemove {
 		input.Labels[shimLabel+"auto-remove"] = "true"
 	}
+
 	args, err := containerArgs(input, name, r.URL.Query().Get("platform"))
 	if err != nil {
 		apiError(w, http.StatusBadRequest, err)
@@ -310,16 +320,19 @@ func (api *runtimeAPI) createContainer(w http.ResponseWriter, r *http.Request) {
 		runtimeError(w, err)
 		return
 	}
+
 	id := strings.TrimSpace(string(result))
 	if id == "" {
 		id = name
 	}
+
 	if len(forwards) > 0 {
 		api.forwards[id] = forwards
 	}
 	if len(owned) > 0 && input.HostConfig.AutoRemove {
 		api.autoVolumes[id] = owned
 	}
+
 	keep = true
 	writeJSON(w, http.StatusCreated, map[string]any{"Id": id, "Warnings": []string{}})
 }
@@ -423,9 +436,10 @@ func inspectContainer(w http.ResponseWriter, r *http.Request) {
 
 func listContainers(w http.ResponseWriter, r *http.Request) {
 	args := []string{"list", "--format", "json"}
-	if queryBool(r, "all") {
+	if queryParamAsBool(r, "all") {
 		args = append(args, "--all")
 	}
+
 	var filters map[string][]string
 	if raw := r.URL.Query().Get("filters"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &filters); err != nil {
@@ -449,9 +463,11 @@ func listContainers(w http.ResponseWriter, r *http.Request) {
 			actual, exists := labels[key]
 			match = match && exists && (!exact || actual == value)
 		}
+
 		if !match {
 			continue
 		}
+
 		ports := []map[string]any{}
 		for key, bindings := range item.ports() {
 			number, proto, err := parsePort(key)
@@ -463,6 +479,7 @@ func listContainers(w http.ResponseWriter, r *http.Request) {
 				ports = append(ports, map[string]any{"IP": binding.HostIP, "PrivatePort": number, "PublicPort": public, "Type": proto})
 			}
 		}
+
 		process := item.Configuration.InitProcess
 		result = append(result, map[string]any{
 			"Id": item.ID, "Names": []string{"/" + item.ID}, "Image": item.Configuration.Image.Reference,
@@ -471,10 +488,12 @@ func listContainers(w http.ResponseWriter, r *http.Request) {
 			"Command": strings.Join(append([]string{process.Executable}, process.Arguments...), " "),
 		})
 	}
+
 	writeJSON(w, http.StatusOK, result)
 }
 
-func queryBool(r *http.Request, key string) bool {
+// queryParamAsBool retrieves a query parameter and parses it as a boolean.
+func queryParamAsBool(r *http.Request, key string) bool {
 	value, _ := strconv.ParseBool(r.URL.Query().Get(key))
 	return value
 }
@@ -490,78 +509,118 @@ func (api *runtimeAPI) containerAction(action string) http.HandlerFunc {
 			return
 		}
 
-		if (action == "start" && item.Status.State == "running") || (action == "stop" && item.Status.State != "running") {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		args := []string{action}
-		if action == "rm" && queryBool(r, "force") {
-			args = append(args, "--force")
-		}
-		if action == "stop" && r.URL.Query().Get("t") != "" {
-			seconds, err := strconv.ParseUint(r.URL.Query().Get("t"), 10, 32)
-			if err != nil {
-				apiError(w, http.StatusBadRequest, err)
+		if action == "start" {
+			if item.Status.State == "running" {
+				w.WriteHeader(http.StatusNotModified)
 				return
 			}
-			args = append(args, "--time="+strconv.FormatUint(seconds, 10))
-		}
 
-		if action == "start" {
-			if err := api.restoreForwards(item); err != nil {
+			if err := api.startContainer(r, item); err != nil {
 				runtimeError(w, err)
 				return
 			}
+
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
-		if action == "start" {
-			for _, forward := range api.forwards[item.ID] {
-				forward.releaseBackend()
+
+		args := []string{action}
+		var removeResources bool
+
+		switch action {
+		case "stop":
+			if item.Status.State != "running" {
+				w.WriteHeader(http.StatusNotModified)
+				return
 			}
-		}
-		current := item
-		if action == "start" && !item.Configuration.InitProcess.Terminal && api.logDir != "" {
-			current, err = api.startCaptured(r, item)
-		} else {
-			_, err = runtimeOutput(r.Context(), append(args, "--", item.ID)...)
-			if err == nil && action == "start" && len(api.forwards[item.ID]) != 0 {
-				current, err = findContainer(r)
+
+			if timeout := r.URL.Query().Get("t"); timeout != "" {
+				seconds, err := strconv.ParseUint(timeout, 10, 32)
+				if err != nil {
+					apiError(w, http.StatusBadRequest, err)
+					return
+				}
+
+				args = append(args, "--time="+strconv.FormatUint(seconds, 10))
 			}
+
+			removeResources = item.Configuration.Labels[shimLabel+"auto-remove"] == "true"
+		case "rm":
+			if queryParamAsBool(r, "force") {
+				args = append(args, "--force")
+			}
+
+			removeResources = true
 		}
-		if err != nil {
+
+		if _, err := runtimeOutput(r.Context(), append(args, "--", item.ID)...); err != nil {
 			runtimeError(w, err)
 			return
 		}
 
-		autoRemove := item.Configuration.Labels[shimLabel+"auto-remove"] == "true"
-		switch {
-		case action == "start":
-			setForwardTargets(api.forwards[item.ID], current)
-			if autoRemove && api.logDir != "" && !item.Configuration.InitProcess.Terminal {
-				api.autoLogs[item.ID] = api.capturePath(item)
-			}
-		case action == "rm" || (action == "stop" && autoRemove):
+		if removeResources {
 			api.removeForwards(item.ID)
+
 			if api.logDir != "" {
 				if err := os.RemoveAll(api.capturePath(item)); err != nil {
 					slog.Warn("cannot remove captured logs", "container", item.ID, "error", err)
 				}
 			}
+
 			delete(api.autoVolumes, item.ID)
 			delete(api.autoLogs, item.ID)
+
 			if volumes := item.Configuration.Labels[shimLabel+"volumes"]; volumes != "" {
 				deleteVolumes(strings.Split(volumes, ","))
 			}
-		case action == "stop":
+		} else {
 			setForwardTargets(api.forwards[item.ID], appleContainer{})
 		}
+
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (api *runtimeAPI) startContainer(r *http.Request, item appleContainer) error {
+	if err := api.restoreForwards(item); err != nil {
+		return err
+	}
+
+	forwards := api.forwards[item.ID]
+	for _, forward := range forwards {
+		forward.releaseBackend()
+	}
+
+	capture := api.logDir != "" && !item.Configuration.InitProcess.Terminal
+	current := item
+	var err error
+
+	if capture {
+		current, err = api.startCaptured(r, item)
+	} else {
+		_, err = runtimeOutput(r.Context(), "start", "--", item.ID)
+		if err == nil && len(forwards) != 0 {
+			current, err = findContainer(r)
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	setForwardTargets(forwards, current)
+	if capture && item.Configuration.Labels[shimLabel+"auto-remove"] == "true" {
+		api.autoLogs[item.ID] = api.capturePath(item)
+	}
+
+	return nil
 }
 
 func validateBind(source string) error {
 	if !filepath.IsAbs(source) {
 		return nil
 	}
+
 	info, err := os.Stat(source)
 	if err != nil {
 		return err

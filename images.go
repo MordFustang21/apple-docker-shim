@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -216,71 +215,31 @@ func pullImage(w http.ResponseWriter, r *http.Request) {
 
 	name := imageReference(query.Get("fromImage"), query.Get("tag"))
 	w.Header().Set("Content-Type", "application/json")
-	progress := pullProgress{
-		stream:   json.NewEncoder(w),
-		response: http.NewResponseController(w),
+	stream := json.NewEncoder(w)
+	if err := stream.Encode(map[string]string{"status": "Pulling " + name}); err != nil {
+		return
 	}
-	if err := progress.emit("Pulling "+name, false); err != nil {
+	if err := http.NewResponseController(w).Flush(); err != nil {
 		return
 	}
 
-	cmd := runtimeCommand(r.Context(), "image", "pull", "--", name)
-	// os/exec serializes writes when both outputs use the same writer.
-	cmd.Stdout, cmd.Stderr = &progress, &progress
-	err := cmd.Run()
-	if progress.pending.Len() > 0 {
-		_ = progress.emit(progress.pending.String(), true)
+	platform := query.Get("platform")
+	if platform == "" {
+		platform = os.Getenv("CONTAINER_DEFAULT_PLATFORM")
+	}
+	if platform == "" {
+		platform = "linux/arm64"
 	}
 
+	output, err := runtimeCommand(r.Context(), "image", "pull", "--progress", "none", "--platform="+platform, "--", name).CombinedOutput()
 	if err != nil {
-		message := err.Error()
-		if progress.last != "" {
-			message = progress.last + ": " + message
+		message := strings.TrimSpace(string(output))
+		if message == "" {
+			message = err.Error()
 		}
-		_ = progress.stream.Encode(map[string]any{"error": message, "errorDetail": map[string]string{"message": message}})
+		_ = stream.Encode(map[string]any{"error": message, "errorDetail": map[string]string{"message": message}})
 		return
 	}
-	_ = progress.emit("Pulled "+name, false)
-}
 
-type pullProgress struct {
-	stream   *json.Encoder
-	response *http.ResponseController
-	pending  bytes.Buffer
-	last     string
-}
-
-func (p *pullProgress) emit(line string, update bool) error {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return nil
-	}
-
-	p.last = line
-	if err := p.stream.Encode(struct {
-		Status string `json:"status"`
-		Update bool   `json:"update,omitempty"`
-	}{line, update}); err != nil {
-		return err
-	}
-	return p.response.Flush()
-}
-
-func (p *pullProgress) Write(data []byte) (int, error) {
-	size := len(data)
-	for len(data) > 0 {
-		end := bytes.IndexAny(data, "\r\n")
-		if end < 0 {
-			_, _ = p.pending.Write(data)
-			break
-		}
-
-		_, _ = p.pending.Write(data[:end])
-		if err := p.emit(p.pending.String(), true); err != nil {
-			return size - len(data) + end, err
-		}
-		p.pending.Reset()
-		data = data[end+1:]
-	}
-	return size, nil
+	_ = stream.Encode(map[string]string{"status": "Pulled " + name})
 }

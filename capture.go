@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,32 @@ import (
 func (api *runtimeAPI) capturePath(item appleContainer) string {
 	key := sha256.Sum256([]byte(item.ID + "\x00" + item.Configuration.CreationDate.String()))
 	return filepath.Join(api.logDir, fmt.Sprintf("%x", key))
+}
+
+func (api *runtimeAPI) claimCapture(r *http.Request) (appleContainer, string, func(), error) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+
+	item, err := findContainer(r)
+	if err != nil {
+		return item, "", nil, err
+	}
+
+	dir := api.capturePath(item)
+	if api.captureUsers == nil {
+		api.captureUsers = make(map[string]int)
+	}
+	api.captureUsers[dir]++
+
+	return item, dir, func() {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+
+		api.captureUsers[dir]--
+		if api.captureUsers[dir] == 0 {
+			delete(api.captureUsers, dir)
+		}
+	}, nil
 }
 
 func (api *runtimeAPI) startCaptured(r *http.Request, item appleContainer) (appleContainer, error) {
@@ -67,18 +94,22 @@ func (api *runtimeAPI) startCaptured(r *http.Request, item appleContainer) (appl
 		if code < 0 {
 			code = 125
 		}
+
 		if _, writeErr := exitFile.WriteString(strconv.Itoa(code)); writeErr != nil {
 			slog.Debug("cannot save exit status", "container", item.ID, "error", writeErr)
 		}
 		_ = exitFile.Close()
+
 		if err != nil {
 			slog.Debug("container attach ended", "container", item.ID, "error", err)
 		}
+
 		done <- err
 	}()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -89,9 +120,14 @@ func (api *runtimeAPI) startCaptured(r *http.Request, item appleContainer) (appl
 			if inspectErr == nil && (!current.Status.StartedDate.Equal(item.Status.StartedDate) || current.Status.State == "running") {
 				return current, nil
 			}
+
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && inspectErr == nil && current.state() == "exited" {
 				return current, nil
+			}
+
+			if inspectErr != nil && item.Configuration.Labels[shimLabel+"auto-remove"] == "true" && runtimeStatus(inspectErr) == http.StatusNotFound {
+				return item, nil
 			}
 			return item, err
 		case <-ticker.C:
@@ -119,9 +155,11 @@ func seekLogTail(file *os.File, lines int64) error {
 		if _, err := file.ReadAt(block, pos); err != nil {
 			return err
 		}
+
 		if pos+size == end && block[len(block)-1] == '\n' {
 			block = block[:len(block)-1]
 		}
+
 		for len(block) > 0 {
 			index := bytes.LastIndexByte(block, '\n')
 			if index < 0 {
@@ -135,6 +173,7 @@ func seekLogTail(file *os.File, lines int64) error {
 			block = block[:index]
 		}
 	}
+
 	_, err = file.Seek(0, io.SeekStart)
 	return err
 }
@@ -143,6 +182,7 @@ func (api *runtimeAPI) capturedLogs(w http.ResponseWriter, r *http.Request, item
 	if api.logDir == "" || item.Configuration.InitProcess.Terminal {
 		return false
 	}
+
 	dir := api.capturePath(item)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return false
@@ -153,17 +193,20 @@ func (api *runtimeAPI) capturedLogs(w http.ResponseWriter, r *http.Request, item
 		file   *os.File
 		writer streamWriter
 	}
+
 	var inputs []logInput
 	for i, name := range []string{"stdout", "stderr"} {
-		if !queryBool(r, name) {
+		if !queryParamAsBool(r, name) {
 			continue
 		}
+
 		file, err := os.Open(filepath.Join(dir, name))
 		if err != nil {
 			runtimeError(w, err)
 			return true
 		}
 		defer file.Close()
+
 		if tail := r.URL.Query().Get("tail"); tail != "" && tail != "all" {
 			lines, err := strconv.ParseUint(tail, 10, 32)
 			if err != nil {
@@ -175,32 +218,39 @@ func (api *runtimeAPI) capturedLogs(w http.ResponseWriter, r *http.Request, item
 				return true
 			}
 		}
+
 		inputs = append(inputs, logInput{file, streamWriter{stream, byte(i + 1)}})
 	}
+
 	w.Header().Set("Content-Type", "application/vnd.docker.raw-stream")
 	if len(inputs) == 0 {
 		return true
 	}
 
-	follow := queryBool(r, "follow") && item.Status.State == "running"
-	waitForCapture := queryBool(r, "shim-wait")
+	follow := queryParamAsBool(r, "follow") && item.Status.State == "running"
+	waitForCapture := queryParamAsBool(r, "shim-wait")
 	if waitForCapture {
 		follow = true
 	}
+
 	if follow {
 		_ = http.NewResponseController(w).Flush()
 	}
+
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+
 	for {
 		for _, input := range inputs {
 			if _, err := io.Copy(input.writer, input.file); err != nil {
 				return true
 			}
 		}
+
 		if !follow {
 			return true
 		}
+
 		select {
 		case <-r.Context().Done():
 			return true
@@ -216,10 +266,155 @@ func (api *runtimeAPI) capturedLogs(w http.ResponseWriter, r *http.Request, item
 	}
 }
 
-func (api *runtimeAPI) waitContainer(w http.ResponseWriter, r *http.Request) {
-	item, err := findContainer(r)
+func (api *runtimeAPI) attachContainer(w http.ResponseWriter, r *http.Request) {
+	if queryParamAsBool(r, "stdin") {
+		apiError(w, http.StatusNotImplemented, errors.New("attach does not support stdin"))
+		return
+	}
+
+	item, dir, release, err := api.claimCapture(r)
 	if err != nil {
 		runtimeError(w, err)
+		return
+	}
+	defer release()
+
+	if api.logDir == "" || item.Configuration.InitProcess.Terminal {
+		apiError(w, http.StatusNotImplemented, errors.New("attach requires captured output without a TTY"))
+		return
+	}
+
+	logs, live := queryParamAsBool(r, "logs"), queryParamAsBool(r, "stream")
+	waitForStart := live && item.state() == "created"
+	exitPath := filepath.Join(dir, "exit")
+
+	type attachOutput struct {
+		path    string
+		file    *os.File
+		channel byte
+	}
+
+	var outputs []attachOutput
+	for i, name := range []string{"stdout", "stderr"} {
+		if !queryParamAsBool(r, name) || (!live && !logs) {
+			continue
+		}
+
+		path := filepath.Join(dir, name)
+		var file *os.File
+		if !waitForStart {
+			file, err = os.Open(path)
+			if err != nil {
+				runtimeError(w, err)
+				return
+			}
+			defer file.Close()
+
+			if !logs {
+				if _, err := file.Seek(0, io.SeekEnd); err != nil {
+					runtimeError(w, err)
+					return
+				}
+			}
+		}
+
+		outputs = append(outputs, attachOutput{path, file, byte(i + 1)})
+	}
+
+	conn, buffered, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		runtimeError(w, err)
+		return
+	}
+	defer conn.Close()
+
+	stopClose := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	defer stopClose()
+
+	status := "200 OK\r\n"
+	if r.Header.Get("Upgrade") != "" {
+		status = "101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n"
+	}
+
+	if _, err := buffered.WriteString("HTTP/1.1 " + status + "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n"); err != nil {
+		return
+	}
+
+	if err := buffered.Flush(); err != nil || len(outputs) == 0 {
+		return
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	startTimeout := time.NewTimer(45 * time.Second)
+	defer startTimeout.Stop()
+
+	for {
+		// Check for exit before reading so the final pass includes all output.
+		info, err := os.Stat(exitPath)
+		if err == nil {
+			waitForStart = false
+
+			for i := range outputs {
+				output := &outputs[i]
+				if output.file == nil {
+					output.file, err = os.Open(output.path)
+					if err != nil {
+						return
+					}
+					defer output.file.Close()
+				}
+
+				if _, err := io.Copy(multiplexedWriter{conn, output.channel}, output.file); err != nil {
+					return
+				}
+			}
+
+			if !live || info.Size() != 0 {
+				return
+			}
+		} else if !waitForStart || !errors.Is(err, os.ErrNotExist) {
+			return
+		}
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-startTimeout.C:
+			if waitForStart {
+				return
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
+func (api *runtimeAPI) waitContainer(w http.ResponseWriter, r *http.Request) {
+	condition := r.URL.Query().Get("condition")
+	switch condition {
+	case "", "not-running", "next-exit", "removed":
+	default:
+		apiError(w, http.StatusBadRequest, errors.New("invalid wait condition"))
+		return
+	}
+
+	item, dir, release, err := api.claimCapture(r)
+	if err != nil {
+		runtimeError(w, err)
+		return
+	}
+	defer release()
+
+	type waitError struct{ Message string }
+	type waitResult struct {
+		StatusCode int
+		Error      *waitError `json:",omitempty"`
+	}
+
+	state := item.state()
+	if (condition == "" || condition == "not-running") && state == "created" {
+		writeJSON(w, http.StatusOK, waitResult{})
 		return
 	}
 
@@ -227,34 +422,110 @@ func (api *runtimeAPI) waitContainer(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusNotImplemented, errors.New("wait requires captured container output"))
 		return
 	}
-	dir := api.capturePath(item)
-	if _, err := os.Stat(dir); err != nil {
+
+	exitPath := filepath.Join(dir, "exit")
+	previous, err := os.Stat(exitPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		runtimeError(w, err)
+		return
+	}
+
+	if previous == nil && (state == "running" || state == "exited" && condition != "next-exit") {
 		apiError(w, http.StatusConflict, errors.New("container has no captured exit status"))
 		return
 	}
 
+	if state != "exited" || condition != "next-exit" {
+		previous = nil
+	}
+
+	// Docker waits for the headers before it sends the start request.
+	w.Header().Set("Content-Type", "application/json")
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
+
+	code, err := waitCapture(r, exitPath, previous, condition == "removed")
+	if r.Context().Err() != nil {
+		return
+	}
+
+	result := waitResult{StatusCode: code}
+	if err != nil {
+		result.Error = &waitError{Message: err.Error()}
+	}
+
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+func waitCapture(r *http.Request, exitPath string, previous os.FileInfo, removed bool) (int, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+
+	var file *os.File
+	var code int
+	var exited bool
+
 	for {
-		data, err := os.ReadFile(filepath.Join(dir, "exit"))
-		if err == nil && len(data) != 0 {
-			code, err := strconv.Atoi(string(data))
-			if err != nil {
-				runtimeError(w, err)
-				return
+		if !exited {
+			if file == nil {
+				var err error
+				file, err = openCaptureExit(exitPath, previous)
+				if err != nil {
+					return 0, err
+				}
+				if file != nil {
+					defer file.Close()
+				}
 			}
-			writeJSON(w, http.StatusOK, struct{ StatusCode int }{code})
-			return
+
+			if file != nil {
+				var data [16]byte
+				n, err := file.ReadAt(data[:], 0)
+				if err != nil && !errors.Is(err, io.EOF) {
+					return 0, err
+				}
+
+				if n > 0 {
+					code, err = strconv.Atoi(string(data[:n]))
+					if err != nil || !removed {
+						return code, err
+					}
+					exited = true
+				}
+			}
 		}
-		if err != nil {
-			runtimeError(w, err)
-			return
+
+		if removed && exited {
+			if _, err := findContainer(r); err != nil {
+				if runtimeStatus(err) == http.StatusNotFound {
+					return code, nil
+				}
+				return 0, err
+			}
 		}
 
 		select {
 		case <-r.Context().Done():
-			return
+			return 0, r.Context().Err()
 		case <-ticker.C:
 		}
 	}
+}
+
+func openCaptureExit(path string, previous os.FileInfo) (*os.File, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || previous == nil {
+		return file, err
+	}
+
+	info, err := file.Stat()
+	if err != nil || os.SameFile(previous, info) {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
 }
